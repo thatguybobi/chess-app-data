@@ -1,0 +1,103 @@
+# Builds the small starter opening book that comes with the chess app, when you press "Run workflow"
+# (Actions > "Build starter book"). It is made from the Lichess game database (CC0, public domain):
+# rated games, blitz or slower, no engines, both players at or above the rating limit. From each
+# month only the beginning is read, until there are enough games.
+# The finished book appears at the bottom of the run's page under "Artifacts" for 7 days. Publishing
+# it as a release is a separate step.
+
+name: Build starter book
+
+on:
+  workflow_dispatch:
+    inputs:
+      months:
+        description: "Months to take games from, separated by spaces"
+        required: true
+        default: "2022-11 2023-11 2024-11 2025-11 2026-11"
+      games:
+        description: "Games from each month"
+        required: true
+        default: "10000"
+      rating:
+        description: "Lowest Lichess rating of both players"
+        required: true
+        default: "2500"
+
+permissions: {}
+
+env:
+  # The program that builds the books (its licences are in the same release). Checked by checksum.
+  PROGRAM_URL: https://github.com/thatguybobi/chess-app-data/releases/download/program-2026-12-26/opening-book-macos-arm64.gz
+  PROGRAM_SHA256: 279566fc03c7120061a3f530da96cb80360e79be02a206ea7a539606912629a5
+
+jobs:
+  book:
+    name: Build book
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Get the book-building program
+        run: |
+          curl -fsSL --retry 3 -o program.gz "$PROGRAM_URL"
+          echo "$PROGRAM_SHA256  program.gz" | shasum -a 256 --check
+          gunzip -c program.gz > opening-book
+          chmod +x opening-book
+          command -v zstd || brew install zstd
+
+      - name: Pick the games
+        env:
+          MONTHS: ${{ inputs.months }}
+          GAMES: ${{ inputs.games }}
+          RATING: ${{ inputs.rating }}
+        run: |
+          [[ "$GAMES" =~ ^[0-9]+$ && "$RATING" =~ ^[0-9]+$ ]] || { echo "Games and rating must be numbers"; exit 1; }
+          mkdir -p pgn
+          for m in $MONTHS; do
+            [[ "$m" =~ ^[0-9]{4}-[0-9]{2}$ ]] || { echo "Not a month: $m"; exit 1; }
+            for try in 1 2 3; do
+              echo "$(date -u +%H:%M:%S) $m, try $try"
+              # The program stops reading when it has enough; curl then ends with an error that does
+              # not matter. A download that breaks off earlier makes the program itself fail.
+              set +e
+              curl -fsSL "https://database.lichess.org/standard/lichess_db_standard_rated_$m.pgn.zst" 2>/dev/null |
+                ./opening-book select "pgn/lichess_$m.pgn" --min-rating "$RATING" --games "$GAMES"
+              result=${PIPESTATUS[1]}
+              set -e
+              [ "$result" = 0 ] && break
+              [ "$try" = 3 ] && exit 1
+              sleep 60
+            done
+          done
+          ls -l pgn
+
+      - name: Build the book
+        run: |
+          VERSION=$(date -u +%Y-%m-%d)
+          mkdir -p out
+          ./opening-book import pgn/*.pgn out/starter-book.sqlite --name "Starter" --plies 40 --skip-duplicates \
+            --info "starter_version=$VERSION" \
+            --info "license=CC0 1.0 (https://creativecommons.org/publicdomain/zero/1.0/)" \
+            --info "attribution=Made from the Lichess game database (https://database.lichess.org/), CC0 1.0" \
+            2>/dev/null | tee out/import-report.txt
+          ./opening-book info out/starter-book.sqlite | tee -a out/import-report.txt
+          ./opening-book query out/starter-book.sqlite | head -8 | tee -a out/import-report.txt || true
+          zstd -19 -T0 -q out/starter-book.sqlite -o out/starter-book.sqlite.zst
+          (cd out && shasum -a 256 starter-book.sqlite.zst starter-book.sqlite | tee checksums.txt)
+          ls -l out
+          {
+            echo "### Starter book $VERSION"
+            echo '```'
+            cat out/import-report.txt out/checksums.txt
+            ls -l out
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: starter-book
+          path: |
+            out/starter-book.sqlite.zst
+            out/checksums.txt
+            out/import-report.txt
+          if-no-files-found: error
+          retention-days: 7

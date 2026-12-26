@@ -1,0 +1,110 @@
+# Builds the app's built-in opening book from the Lichess broadcast games (CC BY-SA 4.0) when you
+# press "Run workflow" (Actions > "Build built-in opening book").
+#
+# Input "months": one month like 2026-11, several separated by spaces, or "all" (every month from
+# 2020-01 to last month). The finished book appears at the bottom of the run's page under
+# "Artifacts" for 7 days. Publishing it as a release is a separate step; the app downloads the
+# release marked "latest".
+
+name: Build built-in opening book
+
+on:
+  workflow_dispatch:
+    inputs:
+      months:
+        description: 'Months to include: e.g. "2026-11", "2026-10 2026-11", or "all"'
+        required: true
+        default: "2026-11"
+
+permissions: {}
+
+env:
+  # The program that builds the books (its licences are in the same release). Checked by checksum.
+  PROGRAM_URL: https://github.com/thatguybobi/chess-app-data/releases/download/program-2026-12-26/opening-book-macos-arm64.gz
+  PROGRAM_SHA256: 279566fc03c7120061a3f530da96cb80360e79be02a206ea7a539606912629a5
+
+jobs:
+  book:
+    name: Build book
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Get the book-building program
+        run: |
+          curl -fsSL --retry 3 -o program.gz "$PROGRAM_URL"
+          echo "$PROGRAM_SHA256  program.gz" | shasum -a 256 --check
+          gunzip -c program.gz > opening-book
+          chmod +x opening-book
+          command -v zstd || brew install zstd
+
+      - name: Download the broadcast games
+        env:
+          MONTHS: ${{ inputs.months }}
+        run: |
+          mkdir -p pgn
+          if [ "$MONTHS" = "all" ]; then
+            MONTHS=""
+            this=$(date -u +%Y-%m)
+            y=2020; n=1
+            while m=$(printf "%04d-%02d" $y $n); [[ "$m" < "$this" ]]; do
+              MONTHS="$MONTHS $m"
+              n=$((n + 1))
+              if [ $n = 13 ]; then n=1; y=$((y + 1)); fi
+            done
+          fi
+          for m in $MONTHS; do
+            [[ "$m" =~ ^[0-9]{4}-[0-9]{2}$ ]] || { echo "Not a month: $m"; exit 1; }
+            echo "Downloading $m"
+            curl -fsSL --retry 3 -o "pgn/lichess_db_broadcast_$m.pgn.zst" \
+              "https://database.lichess.org/broadcast/lichess_db_broadcast_$m.pgn.zst"
+          done
+          ls -l pgn
+          echo "MONTHS_LIST=$(echo $MONTHS | xargs)" >> "$GITHUB_ENV"
+
+      - name: Build the book
+        run: |
+          VERSION=$(date -u +%Y-%m-%d)
+          mkdir -p out
+          ./opening-book import pgn/*.pgn.zst out/builtin-book.sqlite \
+            --name "Built-in" --skip-bots --skip-duplicates --old-format --min-games 2 --no-games \
+            --info "builtin_version=$VERSION" \
+            --info "license=CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)" \
+            --info "attribution=Derived from the Lichess broadcast games database (https://database.lichess.org/), lichess.org, CC BY-SA 4.0. Games converted into opening statistics." \
+            --info "months=$MONTHS_LIST" \
+            2>/dev/null | tee out/import-report.txt
+          ./opening-book info out/builtin-book.sqlite | tee -a out/import-report.txt
+          ./opening-book query out/builtin-book.sqlite | head -8 | tee -a out/import-report.txt || true
+          cd out
+          zstd -19 -T0 -q builtin-book.sqlite -o builtin-book.sqlite.zst
+          GAMES=$(sed -n 's/^games: *\([0-9]*\).*/\1/p' import-report.txt)
+          cat > builtin-book.json <<EOF
+          {
+            "version": "$VERSION",
+            "file": "builtin-book.sqlite.zst",
+            "url": "https://github.com/thatguybobi/chess-app-data/releases/download/book-$VERSION/builtin-book.sqlite.zst",
+            "sha256": "$(shasum -a 256 builtin-book.sqlite.zst | cut -d' ' -f1)",
+            "compressedBytes": $(stat -f %z builtin-book.sqlite.zst),
+            "bookBytes": $(stat -f %z builtin-book.sqlite),
+            "games": $GAMES,
+            "months": "$MONTHS_LIST",
+            "license": "CC BY-SA 4.0",
+            "attribution": "Derived from the Lichess broadcast games database (database.lichess.org), CC BY-SA 4.0"
+          }
+          EOF
+          cat builtin-book.json
+          {
+            echo "### Built-in book $VERSION"
+            echo '```'
+            cat builtin-book.json import-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: builtin-book
+          path: |
+            out/builtin-book.sqlite.zst
+            out/builtin-book.json
+            out/import-report.txt
+          if-no-files-found: error
+          retention-days: 7
