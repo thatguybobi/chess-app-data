@@ -20,13 +20,13 @@ permissions: {}
 
 env:
   # The program that builds the books (its licences are in the same release). Checked by checksum.
-  PROGRAM_URL: https://github.com/thatguybobi/chess-app-data/releases/download/program-2026-12-26/opening-book-macos-arm64.gz
-  PROGRAM_SHA256: 279566fc03c7120061a3f530da96cb80360e79be02a206ea7a539606912629a5
+  PROGRAM_URL: https://github.com/thatguybobi/chess-app-data/releases/download/program-2026-12-26/opening-book-linux-x64.gz
+  PROGRAM_SHA256: e0f0dd18cb8dd22fe7fffa92dc8be6f206ddb3d1c04d109d46f3f2548024e626
 
 jobs:
   book:
     name: Build book
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
       - name: Get the book-building program
@@ -35,7 +35,7 @@ jobs:
           echo "$PROGRAM_SHA256  program.gz" | shasum -a 256 --check
           gunzip -c program.gz > opening-book
           chmod +x opening-book
-          command -v zstd || brew install zstd
+          command -v zstd || { sudo apt-get update && sudo apt-get install -y zstd; }
 
       - name: Download the broadcast games
         env:
@@ -83,8 +83,8 @@ jobs:
             "file": "builtin-book.sqlite.zst",
             "url": "https://github.com/thatguybobi/chess-app-data/releases/download/book-$VERSION/builtin-book.sqlite.zst",
             "sha256": "$(shasum -a 256 builtin-book.sqlite.zst | cut -d' ' -f1)",
-            "compressedBytes": $(stat -f %z builtin-book.sqlite.zst),
-            "bookBytes": $(stat -f %z builtin-book.sqlite),
+            "compressedBytes": $(wc -c < builtin-book.sqlite.zst | tr -d ' '),
+            "bookBytes": $(wc -c < builtin-book.sqlite | tr -d ' '),
             "games": $GAMES,
             "months": "$MONTHS_LIST",
             "license": "CC BY-SA 4.0",
